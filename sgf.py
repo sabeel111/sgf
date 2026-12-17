@@ -34,6 +34,7 @@ heavy wells; the paper's "merge heavy wells last" protection is not reproduced.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import unicodedata
 from dataclasses import dataclass, asdict
@@ -54,6 +55,7 @@ class SGFConfig:
     var_corr: str = "none"  # Jensen correction for merged wells: "none" | "pair" (per RoPE pair) | "scalar"
     var_lambda: float = 1.0  # multiplier on the variance correction
     var_cap: bool = False  # cap the correction at log(mass)
+    layer_cfg: dict | None = None  # {layer_idx: {field: value}} per-layer overrides (hybrid layouts)
     attn_stats: bool = False  # record share of attention probability landing on wells (diagnostic, slower)
     pool: int = 0  # recalled-pool slots in the frame (orbital recall); 0 = no pool
     frame: str = "paper"  # "paper": age map + min-gap spacing (paper §3.2); "linear": v1 linear compression
@@ -118,7 +120,10 @@ class SGFCache:
 
     def __init__(self, cfg: SGFConfig, num_layers: int, sink_mask: torch.Tensor, rotary_inv_freq,
                  attention_scaling: float = 1.0):
-        self.cfg = cfg
+        self.base_cfg = cfg
+        over = {int(k): v for k, v in (cfg.layer_cfg or {}).items()}
+        self.cfgs = [dataclasses.replace(cfg, layer_cfg=None, **over.get(i, {})) for i in range(num_layers)]
+        self.cfg = self.cfgs[0]  # switched to the current layer's config at the start of attend()
         self.layers = [LayerState() for _ in range(num_layers)]
         self.sink_mask = sink_mask
         self.inv_freq = rotary_inv_freq.float()
@@ -132,7 +137,7 @@ class SGFCache:
         C = input_ids.shape[-1]
         dev = input_ids.device
         self.cur_pos = torch.arange(start_pos, start_pos + C, device=dev)
-        if self.cfg.skip_sinks:
+        if self.base_cfg.skip_sinks:
             self.cur_sink = self.sink_mask.to(dev)[input_ids[0]]
         else:
             self.cur_sink = torch.zeros(C, dtype=torch.bool, device=dev)
@@ -223,6 +228,7 @@ class SGFCache:
         """q: [Hq, C, D], k/v: [H, C, D] pre-RoPE. Returns [Hq, C, D] and updates state."""
         cfg = self.cfg
         st = self.layers[layer_idx]
+        self.cfg = cfg = self.cfgs[layer_idx]
         self._cur_layer = layer_idx
         if getattr(self, "stash", None) is not None and layer_idx in self.stash:
             self.stash[layer_idx].append((q.detach().clone(), k.detach().clone(), self.cur_pos.clone()))
