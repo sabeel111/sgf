@@ -57,7 +57,7 @@ def main():
         dev = k.device
         koc = ko.cpu()
         onehot = torch.eye(N)[None].expand(H, N, N).contiguous()
-        Wk, Wv, Wm, _, Ws = cache._merge_to_budget(koc.clone(), onehot, torch.ones(H, N),
+        Wk, Wv, Wm, _, Ws, _ = cache._merge_to_budget(koc.clone(), onehot, torch.ones(H, N),
                                                    torch.arange(N).float()[None].expand(H, N).clone(),
                                                    WELLS, torch.zeros(H, N, D // 2))
         member = (Wv * Wm[..., None]) > 0.5  # [H, W, N]

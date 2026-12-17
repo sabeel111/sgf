@@ -55,10 +55,17 @@ class SGFConfig:
     var_corr: str = "none"  # Jensen correction for merged wells: "none" | "pair" (per RoPE pair) | "scalar"
     var_lambda: float = 1.0  # multiplier on the variance correction
     var_cap: bool = False  # cap the correction at log(mass)
+    evict: str = "none"  # baselines: "h2o" (keep old tokens with most accumulated attention) | "tova" (most
+    #                       attention from the current queries); exact tokens, no merging; use with frame="true"
+    protect: str = "none"  # SGF + attention protection: "vip" (top-`vip` exact tokens by accumulated attention are
+    #                         never merged; demoted ones are merged, not dropped) | "cost" (merge cost x (1 + beta (r_i + r_j)),
+    #                         r = well's accumulated attention / mean)
+    vip: int = 256
+    protect_beta: float = 1.0
     layer_cfg: dict | None = None  # {layer_idx: {field: value}} per-layer overrides (hybrid layouts)
     attn_stats: bool = False  # record share of attention probability landing on wells (diagnostic, slower)
     pool: int = 0  # recalled-pool slots in the frame (orbital recall); 0 = no pool
-    frame: str = "paper"  # "paper": age map + min-gap spacing (paper §3.2); "linear": v1 linear compression
+    frame: str = "paper"  # "true": original positions (eviction baselines); "paper": age map + min-gap spacing (paper §3.2); "linear": v1 linear compression
     keep_young_ratio: float = 0.0  # >0: when mass ratio of a merging pair >= this, keep the lighter (young,
     #                                sharp) well's key/value instead of averaging (paper §3.1 maintenance; threshold ours)
 
@@ -96,6 +103,7 @@ class LayerState:
         self.anchor_k = self.anchor_v = None  # [H, a, D]
         self.wells_k = self.wells_v = None  # [H, n, D]
         self.wells_m = self.wells_p = None  # [H, n] float32
+        self.wells_sc = self.recent_sc = None  # [H, n] / [H, r] attention scores (eviction baselines)
         self.wells_s = None  # [H, n, P] bf16: centered sum of squares of member keys (P=64 RoPE pairs, or 1)
         self.recent_k = self.recent_v = None  # [H, r, D] (bridge + window)
         self.recent_pos = None  # [r] long (original positions)
@@ -108,7 +116,7 @@ class LayerState:
     def nbytes(self):
         tot = 0
         for t in (self.anchor_k, self.anchor_v, self.wells_k, self.wells_v, self.wells_m,
-                  self.wells_p, self.wells_s, self.recent_k, self.recent_v, self.recent_pos):
+                  self.wells_p, self.wells_s, self.wells_sc, self.recent_sc, self.recent_k, self.recent_v, self.recent_pos):
             if t is not None:
                 tot += t.numel() * t.element_size()
         return tot
@@ -207,6 +215,19 @@ class SGFCache:
         self.stats["var_corr_mean"] = self.stats.get("var_corr_mean", 0.0) * 0.99 + 0.01 * corr.mean().item()
         return corr
 
+    def _received(self, qr, K, mask, scaling, rep, H):
+        """Attention probability each key receives from this chunk's queries, summed over the GQA group
+        (H2O) - for TOVA averaged over queries. Returns [H, L]."""
+        Hq, C, _ = qr.shape
+        out = torch.zeros(Hq, K.shape[1], device=qr.device)
+        for h0 in range(0, Hq, 4):
+            lg = torch.einsum("hcd,hld->hcl", qr[h0:h0 + 4].float(), K[h0:h0 + 4].float()) * scaling
+            if mask is not None:
+                lg = lg + (mask[h0:h0 + 4] if mask.shape[0] > 1 else mask).float()
+            p = lg.softmax(-1)
+            out[h0:h0 + 4] = p.mean(1) if self.cfg.evict == "tova" else p.sum(1)
+        return out.view(H, rep, -1).sum(1)
+
     def _record_share(self, qr, K, mask, scaling, a, n):
         """Mean over query heads/tokens of the softmax probability on the wells block, and on the
         single heaviest-scoring well. Accumulated per layer in self.stats['well_share']."""
@@ -245,6 +266,8 @@ class SGFCache:
         # ---- frame positions
         if cfg.frame == "paper":
             shift, wpos = self._paper_frame(st, n, C, cur_pos, force=P > 0)
+        elif cfg.frame == "true":
+            shift, wpos = 0, (st.wells_p if n else None)
         else:
             r0 = int(st.recent_pos[0]) if r > 0 else int(cur_pos[0])
             old_span = r0 - a
@@ -304,7 +327,17 @@ class SGFCache:
             if cfg.attn_stats and n > 0:
                 self._record_share(qr, K, mask, scaling, a, n)
         else:
+            mask = None
             out = F.scaled_dot_product_attention(qr[None], K[None], V[None], scale=scaling)
+        if cfg.evict != "none" or cfg.protect != "none":
+            recv = self._received(qr, K, mask, scaling, rep, H)  # [H, L_cache + C]
+            acc = cfg.evict != "tova"
+            if n:
+                st.wells_sc = st.wells_sc + recv[:, a:a + n] if acc else recv[:, a:a + n]
+            if r:
+                o = a + n + P
+                st.recent_sc = st.recent_sc + recv[:, o:o + r] if acc else recv[:, o:o + r]
+            self._recv_cur = recv[:, L_cache:]
 
         self._update(st, k, v)
         return out[0]
@@ -348,8 +381,12 @@ class SGFCache:
             st.anchor_k = ak if st.anchor_k is None else torch.cat([st.anchor_k, ak], 1)
             st.anchor_v = av if st.anchor_v is None else torch.cat([st.anchor_v, av], 1)
             k, v, pos, sink = k[:, take:], v[:, take:], pos[take:], sink[take:]
+            if cfg.evict != "none" or cfg.protect != "none":
+                self._recv_cur = self._recv_cur[:, take:]
         if k.shape[1] == 0:
             return
+        if cfg.evict != "none" or cfg.protect != "none":
+            st.recent_sc = self._recv_cur if st.recent_sc is None else torch.cat([st.recent_sc, self._recv_cur], 1)
         if st.recent_k is None:
             st.recent_k, st.recent_v, st.recent_pos, st.recent_sink = k, v, pos, sink
         else:
@@ -360,19 +397,46 @@ class SGFCache:
         r = st.recent_k.shape[1]
         if r > cfg.window + cfg.bridge:
             out = r - cfg.window  # absorb the whole bridge, keep the window
-            self._absorb(st, st.recent_k[:, :out], st.recent_v[:, :out], st.recent_pos[:out], st.recent_sink[:out])
+            if cfg.evict != "none":
+                self._evict(st, st.recent_k[:, :out], st.recent_v[:, :out], st.recent_pos[:out], st.recent_sc[:, :out])
+                st.recent_sc = st.recent_sc[:, out:].contiguous()
+            else:
+                sc = None
+                if cfg.protect != "none":
+                    sc = st.recent_sc[:, :out]
+                    st.recent_sc = st.recent_sc[:, out:].contiguous()
+                self._absorb(st, st.recent_k[:, :out], st.recent_v[:, :out], st.recent_pos[:out], st.recent_sink[:out], sc)
             st.recent_k = st.recent_k[:, out:].contiguous()
             st.recent_v = st.recent_v[:, out:].contiguous()
             st.recent_pos = st.recent_pos[out:]
             st.recent_sink = st.recent_sink[out:]
 
-    def _absorb(self, st: LayerState, k, v, pos, sink):
+    def _evict(self, st: LayerState, k, v, pos, sc):
+        """H2O / TOVA: exact old tokens compete for `wells` slots per KV head by attention score."""
+        H, m, D = k.shape
+        np_ = pos.float()[None].expand(H, m)
+        if st.wells_k is None:
+            Wk, Wv, Wp, Ws = k, v, np_.clone(), sc
+        else:
+            Wk, Wv = torch.cat([st.wells_k, k], 1), torch.cat([st.wells_v, v], 1)
+            Wp, Ws = torch.cat([st.wells_p, np_], 1), torch.cat([st.wells_sc, sc], 1)
+        if Wk.shape[1] > self.cfg.wells:
+            keep = Ws.topk(self.cfg.wells, dim=1).indices
+            keep = keep.gather(1, Wp.gather(1, keep).argsort(1))  # back to position order
+            g3 = lambda T: T.gather(1, keep[..., None].expand(-1, -1, T.shape[-1]))
+            Wk, Wv, Wp, Ws = g3(Wk), g3(Wv), Wp.gather(1, keep), Ws.gather(1, keep)
+        st.wells_k, st.wells_v, st.wells_p, st.wells_sc = Wk, Wv, Wp, Ws
+        st.wells_m = torch.ones_like(Wp)
+
+    def _absorb(self, st: LayerState, k, v, pos, sink, sc=None):
         if self.cfg.wells == 0:  # ablation: no wells, evicted tokens are dropped (StreamingLLM-like)
             self.stats["dropped_sinks"] += int(sink.sum())
             return
         keep = ~sink
         self.stats["dropped_sinks"] += int(sink.sum())
         k, v, pos = k[:, keep], v[:, keep], pos[keep]
+        if sc is not None:
+            sc = sc[:, keep]
         H, m, D = k.shape
         if m == 0:
             return
@@ -384,22 +448,43 @@ class SGFCache:
         P = {"none": 0, "pair": D // 2, "scalar": 1}[self.cfg.var_corr]
         ns = torch.zeros(H, m, P, device=k.device) if P else None
         if st.wells_k is None:
-            Wk, Wv, Wm, Wp, Ws = nk, nv, nm, np_.clone(), ns
+            Wk, Wv, Wm, Wp, Ws, Wc = nk, nv, nm, np_.clone(), ns, sc
         else:
             Wk = torch.cat([st.wells_k.float(), nk], 1)
             Wv = torch.cat([st.wells_v.float(), nv], 1)
             Wm = torch.cat([st.wells_m, nm], 1)
             Wp = torch.cat([st.wells_p, np_], 1)
             Ws = torch.cat([st.wells_s.float(), ns], 1) if P else None
-        Wk, Wv, Wm, Wp, Ws = self._merge_to_budget(Wk, Wv, Wm, Wp, self.cfg.wells, Ws)
+            Wc = torch.cat([st.wells_sc, sc], 1) if sc is not None else None
+        if self.cfg.protect == "vip" and Wk.shape[1] > self.cfg.wells:
+            # exact tokens (mass 1) with the most accumulated attention are set aside, the rest merge
+            vip = min(self.cfg.vip, self.cfg.wells)
+            pri = torch.where(Wm == 1, Wc, torch.full_like(Wc, -1.0))
+            top = pri.topk(vip, dim=1).indices
+            prot = torch.zeros_like(Wm, dtype=torch.bool).scatter(1, top, True)
+            n_all = Wk.shape[1]
+            ip = prot.nonzero()[:, 1].view(H, vip)
+            ir = (~prot).nonzero()[:, 1].view(H, n_all - vip)
+            def split(T, idx):
+                if T is None:
+                    return None
+                return T.gather(1, idx[..., None].expand(-1, -1, T.shape[-1])) if T.dim() == 3 else T.gather(1, idx)
+            parts_p = [split(T, ip) for T in (Wk, Wv, Wm, Wp, Ws, Wc)]
+            parts_r = list(self._merge_to_budget(*[split(T, ir) for T in (Wk, Wv, Wm, Wp)], self.cfg.wells - vip,
+                                                 split(Ws, ir), split(Wc, ir)))
+            cat = lambda a, b: None if a is None else torch.cat([a, b], 1)
+            Wk, Wv, Wm, Wp, Ws, Wc = [cat(a, b) for a, b in zip(parts_p, parts_r)]
+        else:
+            Wk, Wv, Wm, Wp, Ws, Wc = self._merge_to_budget(Wk, Wv, Wm, Wp, self.cfg.wells, Ws, Wc)
         # keep wells ordered by mean position (oldest first) for readability
         order = Wp.argsort(dim=1)
         g = lambda t: t.gather(1, order[..., None].expand_as(t)) if t.dim() == 3 else t.gather(1, order)
         st.wells_k, st.wells_v = g(Wk).to(k.dtype), g(Wv).to(k.dtype)
         st.wells_m, st.wells_p = g(Wm), g(Wp)
         st.wells_s = g(Ws).to(k.dtype) if Ws is not None else None
+        st.wells_sc = g(Wc) if Wc is not None else None
 
-    def _merge_to_budget(self, Wk, Wv, Wm, Wp, budget, Ws=None):
+    def _merge_to_budget(self, Wk, Wv, Wm, Wp, budget, Ws=None, Wc=None):
         H = Wk.shape[0]
         ar = None
         while Wk.shape[1] > budget:
@@ -409,6 +494,9 @@ class SGFCache:
             d2 = (sq[:, :, None] + sq[:, None, :] - 2 * Wk @ Wk.transpose(1, 2)).clamp_min(0)
             w = Wm[:, :, None] * Wm[:, None, :] / (Wm[:, :, None] + Wm[:, None, :])
             cost = w * d2
+            if self.cfg.protect == "cost" and Wc is not None:
+                rr = Wc / Wc.mean(1, keepdim=True).clamp_min(1e-9)
+                cost = cost * (1 + self.cfg.protect_beta * (rr[:, :, None] + rr[:, None, :]))
             cost.diagonal(dim1=1, dim2=2).fill_(float("inf"))
             cmin, nn = cost.min(-1)  # [H, n]
             ar = torch.arange(n, device=Wk.device)[None].expand(H, n)
@@ -447,16 +535,20 @@ class SGFCache:
             Wv = Wv.scatter(1, sel[..., None].expand(-1, -1, Wv.shape[-1]), newv)
             Wm = Wm.scatter(1, sel, ms)
             Wp = Wp.scatter(1, sel, newp)
+            if Wc is not None:
+                Wc = Wc.scatter(1, sel, Wc.gather(1, sel) + Wc.gather(1, j))
             if Ws is not None:
                 Ws = Ws.scatter(1, sel[..., None].expand(-1, -1, Ws.shape[-1]), news)
             keep = torch.ones(H, n, dtype=torch.bool, device=Wk.device).scatter(1, j, False)
             idx = keep.nonzero()[:, 1].view(H, n - t)
             Wk, Wv = Wk.gather(1, idx[..., None].expand(-1, -1, Wk.shape[-1])), Wv.gather(1, idx[..., None].expand(-1, -1, Wv.shape[-1]))
             Wm, Wp = Wm.gather(1, idx), Wp.gather(1, idx)
+            if Wc is not None:
+                Wc = Wc.gather(1, idx)
             if Ws is not None:
                 Ws = Ws.gather(1, idx[..., None].expand(-1, -1, Ws.shape[-1]))
             self.stats["merges"] += t
-        return Wk, Wv, Wm, Wp, Ws
+        return Wk, Wv, Wm, Wp, Ws, Wc
 
 
 # -------------------------------------------------------------------- model patching
