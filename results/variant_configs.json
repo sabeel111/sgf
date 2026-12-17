@@ -1,0 +1,264 @@
+{
+ "_note": "SGFConfig keyword overrides (sgf.py) for every named arm in results/field_eval_*.csv and results/gist.jsonl; defaults: anchor 32, wells 512, bridge 256, window 512, mass_bias log, skip_sinks true, frame paper, var_corr none. Passed to field_eval.py / gist_test.py as --variants JSON. sgfvar_keepsinks / sgfvar_truepos were single-text 4K diagnostics (not saved).",
+ "combo128_both": {
+  "var_corr": "scalar",
+  "protect": "vip",
+  "vip": 128,
+  "skip_sinks": false,
+  "frame": "true"
+ },
+ "combo128_keep_paperframe": {
+  "var_corr": "scalar",
+  "protect": "vip",
+  "vip": 128,
+  "skip_sinks": false
+ },
+ "combo256_both": {
+  "var_corr": "scalar",
+  "protect": "vip",
+  "vip": 256,
+  "skip_sinks": false,
+  "frame": "true"
+ },
+ "combocost_both": {
+  "var_corr": "scalar",
+  "protect": "cost",
+  "protect_beta": 1.0,
+  "skip_sinks": false,
+  "frame": "true"
+ },
+ "h2o": {
+  "evict": "h2o",
+  "frame": "true",
+  "skip_sinks": false
+ },
+ "hyb4_top": {
+  "wells": 0,
+  "window": 768,
+  "bridge": 256,
+  "var_corr": "scalar",
+  "layer_cfg": {
+   "0": {
+    "wells": 2944,
+    "band": 2944,
+    "window": 512,
+    "bridge": 256
+   },
+   "1": {
+    "wells": 2944,
+    "band": 2944,
+    "window": 512,
+    "bridge": 256
+   },
+   "28": {
+    "wells": 2944,
+    "band": 2944,
+    "window": 512,
+    "bridge": 256
+   },
+   "15": {
+    "wells": 2944,
+    "band": 2944,
+    "window": 512,
+    "bridge": 256
+   }
+  }
+ },
+ "hyb8_low": {
+  "wells": 0,
+  "window": 768,
+  "bridge": 256,
+  "var_corr": "scalar",
+  "layer_cfg": {
+   "8": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "34": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "5": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "7": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "9": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "12": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "23": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "30": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   }
+  }
+ },
+ "hyb8_top": {
+  "wells": 0,
+  "window": 768,
+  "bridge": 256,
+  "var_corr": "scalar",
+  "layer_cfg": {
+   "0": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "1": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "28": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "15": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "4": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "19": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "11": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   },
+   "13": {
+    "wells": 1600,
+    "band": 1600,
+    "window": 512,
+    "bridge": 256
+   }
+  }
+ },
+ "local_768": {
+  "wells": 0,
+  "window": 768,
+  "bridge": 256,
+  "var_corr": "scalar"
+ },
+ "sgf": {},
+ "sgf_cap2": {
+  "mass_bias": "cap:2",
+  "attn_stats": true
+ },
+ "sgf_half": {
+  "mass_bias": "half",
+  "attn_stats": true
+ },
+ "sgf_log": {
+  "attn_stats": true
+ },
+ "sgf_none": {
+  "mass_bias": "none"
+ },
+ "sgf_var_pair_half": {
+  "var_corr": "pair",
+  "var_lambda": 0.5,
+  "attn_stats": true
+ },
+ "sgf_var_scalar": {
+  "var_corr": "scalar",
+  "attn_stats": true
+ },
+ "sgfvar_both": {
+  "var_corr": "scalar",
+  "skip_sinks": false,
+  "frame": "true"
+ },
+ "sgfvar_keep_paperframe": {
+  "var_corr": "scalar",
+  "skip_sinks": false
+ },
+ "sgfvar_keepsinks": {
+  "var_corr": "scalar",
+  "skip_sinks": false
+ },
+ "sgfvar_truepos": {
+  "var_corr": "scalar",
+  "frame": "true"
+ },
+ "streaming_equal_mem": {
+  "wells": 0,
+  "window": 1024,
+  "bridge": 256
+ },
+ "streamingllm4": {
+  "anchor": 4,
+  "wells": 0,
+  "window": 1052,
+  "bridge": 256
+ },
+ "tova": {
+  "evict": "tova",
+  "frame": "true",
+  "skip_sinks": false
+ },
+ "uncompressed": {
+  "wells": 100000,
+  "band": 16384,
+  "skip_sinks": false,
+  "attn_stats": true
+ },
+ "wells_on_stream": {
+  "window": 1024,
+  "bridge": 256,
+  "attn_stats": true
+ },
+ "wells_on_stream_none": {
+  "window": 1024,
+  "bridge": 256,
+  "mass_bias": "none"
+ },
+ "wells_on_stream_var_scalar": {
+  "window": 1024,
+  "bridge": 256,
+  "var_corr": "scalar",
+  "attn_stats": true
+ }
+}

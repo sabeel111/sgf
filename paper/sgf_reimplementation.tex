@@ -1,0 +1,710 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=4pt,leftmargin=1.5em}
+
+\newcommand{\kpre}{k^{\mathrm{pre}}}
+
+\title{Reimplementing Semantic Gravity Fields\\ on a 2B-Parameter Language Model:\\
+Attention Sinks, Second-Order Well Scoring,\\
+and the Limits of Small-Model Evaluation}
+
+\author{Sabeel Dhanish MM\\ Independent researcher\\ \texttt{sabeeldhanish@gmail.com}}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Semantic Gravity Fields (SGF) is a recently proposed method for running an unmodified language model on long inputs
+with a key--value (KV) cache of fixed size. Old tokens are merged into mass-weighted ``wells'', and exact statements are
+kept in an external memory and recalled on demand. The paper does not release code. We reimplemented SGF from the paper
+text on MiniCPM5-2B, quantised to 4 bits, on a laptop GPU with 4\,GB of memory, and report what we could and could not
+reproduce. With merging disabled, our implementation matches the stock model to within kernel noise. With its external
+memory, SGF recalled lexically cued needles at 4K--16K tokens using a resident state of about 45\,MiB (119 of 120
+samples, and 39 of 40 on fresh seeds). The compressed cache on its own, which the SGF paper does not evaluate
+separately, did worse than a recent-token cache of equal size beyond 4K tokens. Most of its gap to eviction
+baselines came from one step of our implementation: discarding attention-sink tokens, which the paper filters out of
+the merged region. Absorbing them like other tokens, and giving wells the mean of their members' original positions,
+reduced the KL divergence from full attention by 25\% at 8K and 36\% at 16K. We also derived a second-order correction
+for scoring a merged well by its mean key, which the merges can maintain at almost no memory cost. The same formula was
+obtained independently in recent work. On real keys it removes a systematic under-estimate of the attention that wells
+receive, and on a lexical long-range retention probe it raised accuracy at 16K from 60\% to 87\%. At equal memory the
+resulting cache is comparable to H$_2$O and TOVA but does not clearly beat them, and it still has higher perplexity
+than plain streaming. Finally, a test of retrieval without word overlap between question and evidence was not usable:
+even with full attention, the 2B model answered too few such questions at 8K--16K to separate cache methods. Code,
+configurations, frozen benchmark specifications and per-sample outputs are public.
+\end{abstract}
+
+% =====================================================================
+\section{Introduction}
+
+A decoder-only transformer keeps the keys and values of every past token. For MiniCPM5-2B this KV cache costs 42\,KiB
+per token: 168\,MiB at 4K tokens, 672\,MiB at 16K and about 5.25\,GiB at 128K. On consumer hardware the cache, not the
+weights, soon becomes the limit.
+
+Semantic Gravity Fields (SGF)~\citep{siemens2026sgf} address this with a cache of fixed size and an external memory.
+Each attention layer keeps a \emph{field}: a few exact tokens at the start, a set of merged \emph{wells} that summarise
+the distant past, and an exact window of recent tokens. Exact statements are stored outside the model as text and are
+re-encoded into the cache when a prompt needs them. On Gemma~4~E2B the paper reports RULER scores at or above full
+attention at five of six lengths up to the 128K training length, and between 80 and 86 from 256K to 4M tokens, with a
+resident state of about 18\,MB. The method is described as patent pending, and no implementation has been released.
+
+We wanted to know how much of SGF can be rebuilt from its description alone, and how it behaves on a different, smaller
+model with modest hardware. This report describes that reimplementation and the experiments it led to:
+
+\begin{itemize}
+  \item a reimplementation of the SGF field and of single-turn external memory (``orbital memory''), with every
+        undisclosed design choice listed (Section~\ref{sec:impl}), and an equivalence check against the stock model
+        (Section~\ref{sec:sanity});
+  \item needle retrieval and long-text quality measurements at 4K--16K tokens (Sections~\ref{sec:niah}
+        and~\ref{sec:fieldq});
+  \item a test of whether heavy wells take too much attention, which they do not (Section~\ref{sec:massbias});
+  \item a second-order correction for scoring merged wells, with a unit test on real keys and an end-to-end evaluation
+        (Section~\ref{sec:var});
+  \item an equal-memory comparison with H$_2$O, TOVA and StreamingLLM, which showed that discarding attention sinks
+        accounts for most of the field's gap to these baselines in our setting (Section~\ref{sec:sinks});
+  \item an attempt, with safeguards fixed in advance, to evaluate retrieval without lexical overlap on a 2B model, which
+        did not produce a usable benchmark at these lengths (Section~\ref{sec:bench}).
+\end{itemize}
+
+\paragraph{Independent derivations.}
+Two ideas in this report were reached independently by us and by others. We cite that work and claim priority for
+neither. First, the second-order correction for merged wells (Section~\ref{sec:var}) was derived in this work by
+applying Jensen's inequality to SGF's wells. The same expression appears as Proposition~2 of
+\citet{rai2026compensation}, who studies compensation for evicted tokens and finds the correction unreliable when one
+summary stands for thousands of tokens. We apply it per well, to small clusters built by Ward merges, and maintain its
+statistic under merging; in that regime our unit test finds it close to unbiased, so the two results are complementary.
+Second, protecting high-attention tokens from merging (Section~\ref{sec:sinks}) also occurred to us independently. It
+is established prior work~\citep{wan2024d2o,li2024ems,tian2025keepkv}, and we include it only as a comparison.
+
+The reimplementation is based solely on the public paper. No code or private communication from its author was used,
+and this work is not affiliated with or endorsed by SemGrav Inc.
+
+% =====================================================================
+\section{Background and related work}
+\label{sec:background}
+
+\subsection{Semantic Gravity Fields}
+
+In SGF~\citep{siemens2026sgf}, each managed attention layer holds
+\begin{center}\small
+  [anchor]\; [gist wells]\; [recalled pool]\; [bridge]\; [window]\; [current token],
+\end{center}
+and every tier has a fixed maximum size. The anchor (normally the system prompt) and the window are kept exactly. Tokens
+leaving the window pass through a \emph{bridge} and are \emph{absorbed} in batches. At absorption, sink tokens
+(punctuation, chat-template markup and special tokens) are filtered out, and every other token becomes a well of mass 1
+holding its key before rotary position encoding (\emph{pre-RoPE}), its value and its position. Wells are merged only
+once their number exceeds the budget, so the field is lossless until then. A merge combines the cheapest pair, where the
+main cost term is the distance between pre-RoPE keys. The merged well has mass $M'=M_i+M_j$ and the mass-weighted mean
+key, value and position. When attention is computed, each well's logit receives a bias that grows with its mass; the
+paper does not give its form.
+
+Positions are mapped into a fixed frame $[0, A+S]$. The anchor sits at $0..A-1$. Wells are spread over a ``gist band''
+according to their age, with a minimum gap between them. The bridge and window sit just behind the current query, which
+is pinned at $A+S$. Stored keys are rotated to their frame positions whenever they are read, so the positions the model
+sees stay inside a fixed range however long the input becomes.
+
+\emph{Orbital memory} stores exact statements as text, with their true positions and the text that preceded them. A
+write gate based on the model's own surprisal decides what to store. For each prompt, \emph{orbital recall} scores the
+stored statements using the rarity of shared words, the model's own attention from the prompt to each candidate, links
+between records, when a record was written and its update history; the form and weighting of these terms are not given.
+Selected records are \emph{rehydrated}: they are re-encoded in a second context behind the anchor and their preceding
+text, and only their keys and values are kept and placed in the recalled pool for the current turn. The paper evaluates
+on Gemma~4~E2B, where only three global attention layers are managed and the sliding-window layers keep their own
+512-token ring. It states that the field alone ``cannot keep every exact detail'' and does not evaluate the field
+without orbital memory on RULER.
+
+\subsection{Related work}
+
+\paragraph{Eviction.} StreamingLLM~\citep{xiao2024streamingllm} keeps a few initial ``attention sink'' tokens and a
+recent window, and showed that removing the sinks breaks generation. H$_2$O~\citep{zhang2023h2o} keeps tokens with high
+accumulated attention, and TOVA~\citep{oren2024tova} keeps those with high attention from the current query.
+\citet{garcia2026protection} argue that which tokens are structurally protected matters more than the scoring rule, and
+\citet{xie2026certificates} give error certificates for randomised eviction.
+
+\paragraph{Merging and compensation.} D2O~\citep{wan2024d2o}, EMS~\citep{li2024ems} and KeepKV~\citep{tian2025keepkv}
+merge evicted tokens into retained ones, and each protects important tokens from merging in some form.
+MomentKV~\citep{li2026momentkv} summarises evicted tokens by their mean key, mean value and a value--key covariance to
+approximate their attention output. \citet{rai2026compensation} analyses which compensations for evicted tokens help,
+including the second-order logit correction discussed above.
+
+\paragraph{Recalling evicted context.} REFORM~\citep{song2025reform} compresses context and later gathers and recomputes
+the relevant parts, similar in spirit to SGF's rehydration of recalled statements.
+
+\paragraph{Benchmarks.} NoLiMa~\citep{modarressi2025nolima} constructs needle tasks with minimal lexical overlap between
+question and needle and shows that model scores fall sharply with context length. LongMemEval~\citep{wu2025longmemeval}
+tests memory over long multi-session chats.
+
+% =====================================================================
+\section{Implementation}
+\label{sec:impl}
+
+We wrap the attention forward pass of every layer. When no SGF cache is active, the stock forward pass and the standard
+Transformers cache run unchanged; this is our full-attention baseline. When SGF is active, the wrapper computes queries,
+keys and values and hands the pre-RoPE keys to the field. Attention is then a single scaled-dot-product call over the
+anchor, wells, recalled pool, bridge and window, and the current chunk, with stored
+keys rotated to their frame positions at read time, the mass bias supplied as an additive mask, and causal masking
+within the current chunk. Because MiniCPM5-2B has no sliding-window layers, all 42 layers are managed.
+
+The following parts follow the paper as written: the layout and role of each tier; pre-RoPE storage using the model's own
+rotary frequencies; singleton wells and lossless behaviour up to the budget; the merge update; absorption of each prefill
+chunk's overflow before the next chunk; and the position frame, including the age mapping, minimum-gap spacing and
+single upward pass. We unit-tested the frame for band limits, minimum gap and preservation of age order.
+Table~\ref{tab:choices} lists the parts the paper does not specify and what we chose. One choice deserves emphasis. The
+paper says sink tokens are ``filtered out'' at absorption; we read this as discarding them, so in our default field a
+sink is lost once it leaves the bridge. Section~\ref{sec:sinks} shows that this reading is costly on MiniCPM5-2B.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{11.6cm}}
+\toprule
+Component & Our choice \\
+\midrule
+Tier sizes & Anchor 32, window 512 and bridge 256 tokens; 512 wells per KV head per layer. At most 1{,}312 entries per head
+             in total, about 54\,MiB at any length (44--45\,MiB measured). \\
+Sinks & Special and added tokens, plus every vocabulary entry that decodes to whitespace or punctuation only
+        (2{,}774 of 130{,}560 entries). Discarded at absorption (our reading of ``filtered out''). \\
+Merge cost & Ward's criterion~\citep{ward1963}, $\frac{m_im_j}{m_i+m_j}\lVert \kpre_i-\kpre_j\rVert^2$, per KV head.
+             Merges are applied in batches of disjoint mutual-nearest-neighbour pairs, cheapest first, which
+             approximates greedy closest-pair merging at lower cost. \\
+Mass bias & $+\log M$ added to the well's logit, so that a well of mass $M$ behaves like $M$ identical tokens. \\
+Statement units & Split at sentence ends and newlines; at most 64 and at least 4 tokens. \\
+Write gate & A unit is stored if its mean surprisal is in the top 75\% of the document's units (store size 43, 88 and
+             179\,KiB at 4K, 8K and 16K tokens). \\
+Recall & Word rarity only: the sum of in-store inverse document frequencies of the content words a record shares with
+         the prompt. Records scoring at least 50\% of the best are kept, at most 4 records and 256 pool tokens, with 64
+         tokens of preceding text for rehydration. \\
+Not implemented & The merge-cost terms ``merge heavy wells last'', ``protect actively read wells'' and ``keep topics
+                  apart''; read-frequency protection; the topic codebook; coarsening of stale topics; release of
+                  monopolising wells; the attention, link, time and history terms of recall; multi-turn pool handling;
+                  disk paging. A ``keep the young well'' rule exists only as an ablation. \\
+\bottomrule
+\end{tabular}
+\caption{Our choices for components the SGF paper leaves unspecified.}
+\label{tab:choices}
+\end{table}
+
+% =====================================================================
+\section{Experimental setup}
+\label{sec:env}
+
+\subsection{Hardware, software and model}
+
+All experiments ran on one laptop (Table~\ref{tab:env}). The full-attention baseline and every compressed method share the
+same loaded weights.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{12.2cm}}
+\toprule
+Model & \texttt{openbmb/MiniCPM5-2B}~\citep{minicpm5}. Llama-style architecture with 42 layers, all using full
+        attention; 16 query heads and 2 KV heads; head dimension 128; hidden size 2048; RoPE~\citep{su2024rope} with
+        $\theta=5\times10^{6}$ and no RoPE scaling; trained context 131{,}072 tokens; vocabulary 130{,}560; untied
+        input and output embeddings. \\
+Quantisation & bitsandbytes 4-bit NF4~\citep{dettmers2023qlora} with double quantisation and bf16 compute; input
+        embeddings and output head kept in bf16; about 2\,GB of GPU memory for the weights. \\
+GPU & NVIDIA GeForce RTX 3050 Laptop GPU, 4\,GB; driver 615.78.08; CUDA 13.2. \\
+CPU and memory & AMD Ryzen 5 5600H (6 cores, 12 threads); 16\,GB RAM. \\
+Operating system & Linux kernel 7.2 (Arch-based distribution). \\
+Software & Python 3.12.15, PyTorch 2.15.0 (CUDA 13.2 build), Transformers 5.27.1, bitsandbytes 0.51.0,
+        Accelerate 1.16.0, NumPy 2.5.5, pandas 3.1.2. \\
+Inference & Greedy decoding, thinking mode off. Prompts are prefilled in chunks of 512 tokens. Kernels downloaded from
+        the Hugging Face Hub are disabled, because Transformers would otherwise use a fused rotary kernel on the stock
+        path only. \\
+Data & WikiText-103 test split~\citep{merity2017wikitext}; NoLiMa needle sets and haystacks~\citep{modarressi2025nolima};
+        LongMemEval~\citep{wu2025longmemeval}. \\
+\bottomrule
+\end{tabular}
+\caption{Hardware, software and model configuration.}
+\label{tab:env}
+\end{table}
+
+\subsection{Evaluation protocol}
+\label{sec:protocol}
+
+\paragraph{Field quality.} For each length $L$ we take five windows of WikiText-103 test text (starting at token
+$1000+40000i$, $i=0,\dots,4$), prepend the BOS token and run the model teacher-forced in 512-token chunks. On the last
+1{,}024 tokens we measure perplexity, the fraction of positions where the method's top-1 prediction matches full
+attention, and the mean KL divergence $\mathrm{KL}(p_{\text{full}}\,\|\,p_{\text{method}})$ of the next-token
+distributions. Tables report the mean over the five texts of each per-text value. We regard KL as the most direct measure
+of how faithfully a compressed cache stands in for the full one.
+
+\paragraph{Equal memory.} Every compressed method holds at most 1{,}312 entries per KV head per layer, and measured cache
+sizes for the compared methods lie between 43.6 and 44.2\,MiB. Two diagnostic arms differ and are marked where they
+appear (wells added on top of streaming, 65\,MiB; a 768-token window without wells, 33\,MiB). The configurations are:
+\begin{itemize}
+  \item \emph{SGF}: anchor 32, 512 wells, bridge 256 and window 512.
+  \item \emph{Streaming}: our equal-memory recent-token arm, modelled on the one in the SGF paper (which keeps 4
+        initial tokens): anchor 32, bridge 256 and window 1{,}024.
+  \item \emph{StreamingLLM}: 4 sink tokens, bridge 256 and window 1{,}052.
+  \item \emph{H$_2$O and TOVA}: the same layout as SGF, except that the 512 well slots hold exact old tokens selected by
+        attention score instead of merged wells. H$_2$O scores tokens by the attention they have accumulated. TOVA
+        scores them by the attention from the current chunk's queries (during decoding, a single query).
+\end{itemize}
+The exact configuration of every named arm is released with the results.
+
+\paragraph{Statistics.} Accuracy comparisons between two methods on the same samples use the exact two-sided McNemar
+test~\citep{mcnemar1947} on discordant pairs. For field quality, where only five texts are available, we report how many
+of the texts favour one method when differences are small.
+
+% =====================================================================
+\section{Reproducing the basic behaviour}
+
+\subsection{Equivalence without merging}
+\label{sec:sanity}
+
+If nothing is merged or dropped, SGF should reproduce the stock model. We compared the two on 3{,}000 WikiText tokens,
+teacher-forced in 512-token chunks (Table~\ref{tab:sanity}). Keeping every token in the window, or absorbing all 2{,}712
+older tokens as unmerged wells, both give 98.40\% top-1 agreement with the stock model. Switching the stock model itself
+from SDPA to eager attention gives 98.47\%, so the remaining difference is numerical noise from the attention kernel.
+The same table contains an early sign of the result in Section~\ref{sec:sinks}: when sinks are discarded, even with no
+merging at all, agreement falls to 95.0\%, a larger loss than the full compressed field shows at this length.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{6.4cm}ccc}
+\toprule
+Comparison with the stock model & Top-1 agreement & Max $|\Delta\text{logit}|$ & Mean $|\Delta\text{logit}|$ \\
+\midrule
+SGF, all tokens in the window & 98.40\% & 0.594 & 0.043 \\
+SGF, 2{,}712 unmerged wells & 98.40\% & 0.594 & 0.043 \\
+Stock model, eager vs SDPA (noise floor) & 98.47\% & 0.581 & 0.047 \\
+Stock model run twice & 100\% & 0 & 0 \\
+\midrule
+SGF, unmerged wells, sinks discarded & 95.0\% & 10.9 & 0.211 \\
+SGF, default compressed field & 95.9\% & 10.3 & 0.145 \\
+\bottomrule
+\end{tabular}
+\caption{No-merge equivalence check on 3{,}000 tokens.}
+\label{tab:sanity}
+\end{table}
+
+\subsection{Needle retrieval with orbital memory}
+\label{sec:niah}
+
+We built needle-in-a-haystack prompts from WikiText-103 test text. The needle is either a seven-digit ``magic number'' or
+four key--value pairs, of which one is queried. Needle depth is spread evenly from 5\% to 95\% of the prompt, with 20
+samples per task and length. Answers are scored by exact string match within 16 generated tokens.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{llcccrrr}
+\toprule
+Length & Method & Magic & KV & All & Cache (MiB) & Prefill tok/s & Decode tok/s \\
+\midrule
+\multirow{3}{*}{4K}  & Full attention & 0.95 & 1.00 & 0.975 & 168 & 1789 & 24.5 \\
+                     & SGF field only & 0.20 & 0.10 & 0.15  & 44  & 975  & 11.2 \\
+                     & SGF + orbital  & 1.00 & 0.95 & 0.975 & 45 + 1.7 & 878 & 10.1 \\
+\midrule
+\multirow{3}{*}{8K}  & Full attention & 0.95 & 0.90 & 0.925 & 336 & 1466 & 24.5 \\
+                     & SGF field only & 0.05 & 0.05 & 0.05  & 44  & 797  & 11.2 \\
+                     & SGF + orbital  & 1.00 & 1.00 & 1.00  & 45 + 1.5 & 757 & 10.3 \\
+\midrule
+\multirow{3}{*}{16K} & Full attention & 1.00 & 0.80 & 0.90  & 672 & 1080 & 24.5 \\
+                     & SGF field only & 0.00 & 0.00 & 0.00  & 44  & 681  & 11.2 \\
+                     & SGF + orbital  & 1.00 & 1.00 & 1.00  & 45 + 1.1 & 643 & 10.0 \\
+\bottomrule
+\end{tabular}
+\caption{Needle retrieval, 40 samples per length. For SGF + orbital, the second cache term is the recalled pool.}
+\label{tab:niah}
+\end{table}
+
+The field alone found the needle only when it was still in the exact window or bridge. This agrees with the paper, which
+assigns exact recall to orbital memory. With orbital memory, the needle passed the write gate in 95--100\% of samples and
+was recalled in 87.5--100\% of them. In all but one of the remaining samples the needle was still inside the window; the
+one failure (4K, key--value task, depth 0.48) never passed the write gate. Between 1.0 and 1.2 records were recalled per
+question on average. SGF with orbital memory can score above full attention, likely because lexical recall usually
+returns only the queried key--value pair, so the three distractor pairs drop out of view.
+
+These numbers come with two caveats. First, the orbital-memory settings in Table~\ref{tab:choices} are our second
+attempt, chosen after looking at the failures of the first attempt on the same samples (which scored 47.5\%, 70\% and
+60\%). To check for overfitting, we froze the settings and ran fresh seeds with new offsets, needles and keys, 10 per task
+and length. SGF with orbital memory scored 20/20 at 8K and 19/20 at 16K, against 16/20 and 19/20 for full attention and
+2/20 and 0/20 for the field alone. Second, the question shares rare words with the needle, which suits word-based recall.
+This task says nothing about retrieving paraphrased content.
+
+\subsection{Ablations on the needle task}
+
+At 4K and 8K tokens (10 samples per task per length, field only), the following variants all scored 2/20, because only
+needles still inside the window were found: keeping sinks, no mass bias, a ``keep the young well'' rule, a linear
+position frame instead of the paper's, and no wells at all. Only the well budget changed the outcome. With 2{,}048
+wells, the field scored 18/20 at 4K and 6/20 at 8K, at 108\,MiB. The needle task therefore cannot tell field variants
+apart, and the rest of the paper uses measurements that can.
+
+\subsection{Field quality on long text}
+\label{sec:fieldq}
+
+Table~\ref{tab:fieldq} compares the field as we implemented it from the paper with the equal-memory streaming cache.
+SGF is better at 4K, but at 8K and 16K streaming is better on all three measures. The rest of this report is largely an
+attempt to explain this gap.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lccccccc}
+\toprule
+& \multicolumn{3}{c}{Perplexity} & \multicolumn{2}{c}{Top-1 agreement} & \multicolumn{2}{c}{KL from full} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+Length & Full & SGF & Streaming & SGF & Streaming & SGF & Streaming \\
+\midrule
+4K  & 17.02 & \textbf{18.89} & 19.10 & \textbf{85.1\%} & 82.8\% & \textbf{0.111} & 0.154 \\
+8K  & 16.63 & 19.40 & \textbf{18.03} & 80.5\% & \textbf{80.8\%} & 0.231 & \textbf{0.218} \\
+16K & 12.58 & 14.56 & \textbf{13.63} & 81.7\% & \textbf{83.0\%} & 0.192 & \textbf{0.158} \\
+\bottomrule
+\end{tabular}
+\caption{Field quality of SGF as implemented from the paper, against equal-memory streaming (5 texts per length).}
+\label{tab:fieldq}
+\end{table}
+
+% =====================================================================
+\section{Understanding the field}
+
+\subsection{Do heavy wells take too much attention?}
+\label{sec:massbias}
+
+Our first hypothesis was that the $\log M$ bias lets heavy wells capture too much attention. The paper mentions
+releasing wells that monopolise a head, which suggests the author saw something similar. We recorded the attention each
+cache entry receives at 8K tokens (5 texts). Wells receive 10.3\% of the total attention probability. In a field large
+enough that nothing is merged or discarded, the same old tokens receive 14.4\%. The single most-attended well receives
+about as much attention as the most-attended old token does without compression (1.2\% against 0.9\%). Removing or
+halving the bias lowered perplexity slightly at 8K (19.40 to 19.27 and 19.28) but raised KL (0.231 to 0.270 and 0.245)
+and reduced the wells' share of attention further (to 4.2\% and 6.6\%). Part of the 10.3\% versus 14.4\% difference
+comes from the discarded sinks, which the uncompressed field keeps; the unit test in the next section measures the
+under-weighting of wells without this confound.
+
+We also placed the 512 wells on top of the equal-memory streaming cache, which uses 65\,MiB instead of 44\,MiB.
+This lowered KL from 0.218 to 0.166 at 8K and from 0.158 to 0.147 at 16K, but did not improve perplexity (18.03 to 18.09,
+and 13.63 to 13.91). The wells therefore carry useful information, but at equal memory they are worth less than the exact
+recent tokens they replace. The hypothesis was wrong in direction: wells receive too little attention, not too much.
+
+\subsection{A second-order correction for merged wells}
+\label{sec:var}
+
+\paragraph{Derivation.} Consider a well formed from pre-RoPE keys $k_1,\dots,k_m$ with mean $\mu$. SGF scores it as a
+single key $\mu$ with bias $\log m$. What it ought to reproduce is the total unnormalised attention its members would
+have received, $\log\sum_i \exp(s\,q^\top k_i)$, where $s=1/\sqrt{D}$ is the attention scale and $D=128$ the head
+dimension. Since $\exp$ is convex, Jensen's inequality gives
+\[
+  \log m + s\,q^\top\mu \;\le\; \log\sum_{i=1}^{m} e^{s\,q^\top k_i},
+\]
+so the $\log M$ bias under-weights every merged well, and more so the more its members differ. A second-order cumulant
+expansion of the right-hand side, exact in expectation when the scores $q^\top k_i$ are Gaussian, gives
+\begin{equation}
+  \log\sum_{i=1}^{m} e^{s\,q^\top k_i} \;\approx\; \log m + s\,q^\top\mu + \tfrac12 s^2\, q^\top\Sigma\, q ,
+  \label{eq:var}
+\end{equation}
+where $\Sigma$ is the covariance of the members' keys. This is the expression that also appears as Proposition~2 of
+\citet{rai2026compensation}. Storing a full $\Sigma$ per well is too expensive. Instead, each well stores the centred sum
+of squares $S=\sum_i\lVert k_i-\mu\rVert^2$, which combines exactly when two wells merge~\citep{chan1979variance}:
+\begin{equation}
+  S' = S_i + S_j + \frac{m_im_j}{m_i+m_j}\,\lVert \mu_i-\mu_j\rVert^2 .
+\end{equation}
+The last term is the Ward cost of the merge, which is already computed. (In the running model, $S$ is stored in the
+key's 16-bit precision, so the update is exact only up to storage precision.) To use $S$ we need an approximation of
+$\Sigma$ that is unaffected by the rotary rotation applied at read time; isotropic forms have this property. We tested
+two of them.
+\begin{itemize}
+  \item \emph{Scalar}: $\Sigma\approx\sigma^2 I$ with $\sigma^2=S/(D\,m)$. The correction becomes
+        $\tfrac12 s^2\sigma^2\lVert q\rVert^2$, at the cost of one extra number per well.
+  \item \emph{Pair}: one isotropic variance for each rotary pair of dimensions $(d,\,d+64)$. Each pair is rotated as a
+        unit, so this form is also rotation-invariant. It adds 25\% to the memory of the wells.
+\end{itemize}
+
+\paragraph{Unit test on real keys.} We captured queries and keys at layers 0, 2, 13, 28 and 40 on an 8K-token text and
+clustered the roughly 7.4K old tokens of each head into 512 wells with SGF's merge rule in a single pass (sinks
+included). For the last 256 queries, we compared each estimator with the exact log-sum-exp over each well's members,
+with all members rotated to a common position (offsets 0 and 600). The test therefore isolates the scoring of a well and
+does not cover the spread of positions inside a well or the effects of streaming absorption. The statistics were tracked
+in 32-bit precision and matched a direct recomputation (relative error $6\times10^{-8}$). With $\log M$ alone, the
+estimated total attention mass of the wells is too low by 0.29 nats; the estimate is about 75\% of the true mass. The
+scalar correction reduces this error to $-0.003$ nats and lowers the mean absolute per-well error from 0.32 to 0.17. The
+pair form overshoots ($+0.15$), and half the pair correction undershoots ($-0.07$). We used the scalar form from here on.
+
+\paragraph{End-to-end effect.} With the scalar correction, the wells' share of attention at 8K rises from 0.103 to
+0.121. KL from full attention falls from 0.231 to 0.219 at 8K and from 0.192 to 0.183 at 16K, and is lower in 8 of the
+10 texts across both lengths. With wells on top of streaming, KL falls from 0.166 to 0.152 at 8K and from 0.147 to 0.138
+at 16K, lower in all 10 texts. Perplexity does not change beyond noise ($\pm0.2$). The correction matters more for
+long-range lexical retention (Section~\ref{sec:gist}).
+
+\subsection{Allocating wells to selected layers}
+
+Layers differ in how much they attend to distant tokens. We spent the same memory (43.8\,MiB) on wells in only the 8
+layers that put the most attention on old tokens (layers 0, 1, 4, 11, 13, 15, 19 and 28, with 1{,}600 corrected wells
+each). The other layers kept an exact recent window of 768+256 tokens. Compared with corrected wells on all layers, this
+improved perplexity (8K: 19.46 to 18.70; 16K: 14.73 to 14.07) and KL (0.219 to 0.211; 0.183 to 0.164). The perplexity
+gain, however, comes from the larger exact window. Putting the same budget on the 8 layers that look least far back gave
+18.92 and 13.94, and using no wells and a 768-token window on every layer, at only 33\,MiB, gave 18.70 and 13.87,
+matching or beating the selected layers. The wells on the selected layers do lower KL (0.211 against 0.260 for the window
+alone at 8K). As the next section shows, this configuration loses almost all long-range content, so choosing a cache
+configuration by perplexity alone would have been misleading.
+
+\subsection{A long-range lexical retention probe}
+\label{sec:gist}
+
+To measure whether far-back content survives compression, we built a probe from WikiText article bodies with titles and
+headings removed. Each document contains a target segment of about 1{,}200 tokens from one article. The segment ends
+3.8K--6.6K tokens before the question in 8K documents and 8.0K--14.4K tokens before it in 16K documents. The question asks
+which subject the document discusses and offers four titles: the target's and three titles of articles not in the
+document. We score the answer by the model's probabilities for the four option letters, with orbital memory turned off
+and 30 samples per length.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lcc}
+\toprule
+Method (field only, equal memory) & 8K & 16K \\
+\midrule
+No document (prior) & 23\% & 37\% \\
+Full attention & 100\% & 100\% \\
+Streaming & 23\% & 30\% \\
+SGF as implemented from the paper & 90\% & 60\% \\
+SGF with the scalar correction & 93\% & 87\% \\
+Wells on 8 selected layers & 37\% & 33\% \\
+\bottomrule
+\end{tabular}
+\caption{Retention probe accuracy (30 samples per length). At 16K, the correction turns 9 wrong answers into right ones
+and 1 right answer into a wrong one (exact McNemar $p\approx0.02$; see the caveats in the text).}
+\label{tab:gist}
+\end{table}
+
+Streaming and the layer-selective cache perform at the level of the no-document prior. SGF keeps much of the
+information, and at 16K the correction makes a clear difference.
+
+The probe has three limitations. First, in 59 of the 60 samples every word of the correct title appears verbatim in the
+target segment, because Wikipedia articles name their subject. The probe therefore measures whether the cache still
+reflects that a particular name appeared far back, not understanding of a topic, and it favours methods that keep exact
+tokens. Second, the 30 samples at each length draw on only 20 (8K) and 26 (16K) distinct target articles, so samples are
+not fully independent, as the McNemar test assumes. Third, the same probe was used repeatedly while choosing
+configurations, without correction for multiple comparisons. The $p$-values should be read with this in mind.
+
+\subsection{Attention sinks, positions and eviction baselines}
+\label{sec:sinks}
+
+We next compared SGF with eviction methods at equal memory. As a check on our H$_2$O implementation, giving it an
+unlimited budget reproduces full attention (perplexity 20.4154 against 20.4089 on a 4K text).
+
+An exploratory run on a single 4K text, whose outputs were not kept, pointed to two departures from our default
+implementation. The first is \emph{keeping sinks}: absorbing sink tokens as ordinary wells instead of discarding them.
+They are then merged like any other token, not kept exact. The second is \emph{original positions}: placing each well
+at the mass-weighted mean of its members' original positions instead of using the paper's compressed position frame.
+With both changes and the correction, SGF reached perplexity 21.57 and KL 0.046 on that text, level with H$_2$O at 21.51
+and 0.045 (full attention: 20.41). Keeping sinks alone gave 21.68 and 0.049; original positions alone gave 22.05 and
+0.062. We then ran these configurations, the baselines and three protection variants at 8K and 16K
+(Table~\ref{tab:sinks}).
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{7.6cm}cccc}
+\toprule
+& \multicolumn{2}{c}{Perplexity / KL} & \multicolumn{2}{c}{Retention probe} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Method (equal memory) & 8K & 16K & 8K & 16K \\
+\midrule
+Full attention & 16.63 / 0 & 12.58 / 0 & 100\% & 100\% \\
+Streaming & 18.03 / 0.218 & 13.63 / 0.158 & 23\% & 30\% \\
+StreamingLLM (4 sinks) & 18.33 / 0.250 & 13.67 / 0.178 & 20\% & 23\% \\
+H$_2$O & 18.10 / 0.184 & 13.53 / 0.130 & 90\% & 93\% \\
+TOVA & 17.80 / 0.161 & 13.28 / 0.129 & 30\% & 30\% \\
+\midrule
+SGF + correction, sinks discarded, paper frame & 19.46 / 0.219 & 14.73 / 0.183 & 93\% & 87\% \\
+SGF + correction, sinks kept, paper frame & 18.66 / 0.178 & 14.12 / 0.143 & 100\% & 93\% \\
+SGF + correction, sinks kept, original positions & 18.40 / 0.165 & 13.87 / 0.117 & 97\% & 83\% \\
+\quad + 128 high-attention tokens kept exact & 18.47 / 0.162 & 13.87 / 0.113 & 93\% & 97\% \\
+\quad + 256 high-attention tokens kept exact & 18.66 / 0.170 & 13.98 / 0.119 & 97\% & 93\% \\
+\quad + attention-weighted merge cost & 18.46 / 0.168 & 14.01 / 0.125 & 97\% & 83\% \\
+\bottomrule
+\end{tabular}
+\caption{Equal-memory comparison, field only. Perplexity and KL over 5 texts per length; retention probe over 30
+samples per length.}
+\label{tab:sinks}
+\end{table}
+
+We draw five conclusions from Table~\ref{tab:sinks}.
+
+\emph{Discarding sinks caused most of the gap to the eviction baselines.} Keeping sinks alone lowered KL from 0.219 to
+0.178 at 8K (19\%) and from 0.183 to 0.143 at 16K (22\%). Measured against the gap between our default field and TOVA,
+the best baseline on KL, this recovers 0.041 of 0.058 at 8K and 0.040 of 0.054 at 16K, about 70--75\%. Adding original
+positions lowered KL further, to 0.165 and 0.117, for total reductions of 25\% and 36\%. This fits the attention-sink
+phenomenon described for StreamingLLM~\citep{xiao2024streamingllm}: tokens that look uninformative, such as
+punctuation, attract attention the model depends on. The effect may be much smaller in the setting of the SGF paper,
+where only three global layers are managed and the sliding-window layers keep their own recent sinks.
+
+\emph{Against the baselines, KL is comparable at 8K and somewhat lower at 16K.} At 8K, the sinks-kept field (0.165) is
+level with TOVA (0.161) and lower in 2 of 5 texts. At 16K its mean KL (0.117) is lower than every baseline's (TOVA:
+0.129), but it is lower than TOVA's in only 3 of 5 texts.
+
+\emph{Perplexity still trails.} Even with both changes, the field's perplexity is higher than that of plain streaming
+(18.40 against 18.03 at 8K; 13.87 against 13.63 at 16K), H$_2$O and TOVA, although its KL is lower than streaming's.
+TOVA has the lowest perplexity at both lengths but keeps almost nothing from far back (30\% on the probe), the same
+pattern as the layer-selective cache.
+
+\emph{On retention, SGF is comparable to H$_2$O, not better.} Against the sinks-kept configuration with original
+positions, H$_2$O wins 5 samples and loses 2 at 16K (exact McNemar $p=0.45$).
+
+\emph{Protection and the position frame make no significant difference on the probe.} The largest difference from the
+sinks-kept configuration with original positions is 4 discordant samples against 0 at 16K ($p=0.125$). The paper's
+position frame costs about 0.25 in perplexity at both lengths. With original positions, the positions the model sees
+grow with the input. That is harmless here, because 16K is far inside the trained range of 131{,}072 tokens, but the
+fixed frame is what makes SGF usable on inputs longer than that range, so this trade-off would need revisiting for very
+long streams.
+
+Two further caveats apply. We did not run the sinks-kept configuration without the correction, so the correction's
+contribution in this improved configuration is not isolated. All results in this subsection were obtained on
+development data and have not been confirmed on held-out splits.
+
+% =====================================================================
+\section{Testing retrieval without lexical overlap}
+\label{sec:bench}
+
+The needle task and the retention probe both reward word overlap between question and evidence. SGF claims more than
+that, so we looked for a test without such overlap. Before running any compressed method on such a test, we fixed the
+following rules:
+\begin{itemize}
+  \item a benchmark is calibrated using full attention only;
+  \item it is frozen, and its SHA-256 hash recorded in version control, before any compressed method runs on it;
+  \item it is split into development and test sets;
+  \item it includes control conditions that reveal shortcuts.
+\end{itemize}
+
+\paragraph{LongMemEval.} We froze a multi-session benchmark derived from LongMemEval~\citep{wu2025longmemeval}. It covers
+three question types (single-session-user, single-session-assistant and knowledge-update) at 8K and 16K tokens, with 366
+samples split 134/232 between development and test by a hash of the question identifier. Only about 11\% of its
+questions have low word overlap with their evidence, which leaves 12 test samples per length. That is too few to study
+paraphrased recall on its own, and we have not yet evaluated methods on it.
+
+\paragraph{NoLiMa.} We used the official needle sets, task template and shuffled-book haystacks of
+NoLiMa~\citep{modarressi2025nolima}, with 58 instances per format and length and the needle placed at one of four depths
+(10, 25, 40 or 55\% of the context). As a control, the same prompts are also run with the needle removed. Full attention
+is clearly above the control, but low (Table~\ref{tab:nolima}), consistent with NoLiMa's finding that scores drop
+sharply with context length. With a ceiling of 24--29\% on 58 instances, differences between cache methods would come
+down to a handful of samples.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lcccc}
+\toprule
+Full attention (needle removed) & 1K & 4K & 8K & 16K \\
+\midrule
+Open answer & 41\% (0\%) & 17\% (0\%) & 14\% (0\%) & 9\% (0\%) \\
+Multiple choice & 53\% (3\%) & 48\% (2\%) & 29\% (0\%) & 24\% (0\%) \\
+\bottomrule
+\end{tabular}
+\caption{NoLiMa accuracy with the uncompressed model, 58 instances per cell.}
+\label{tab:nolima}
+\end{table}
+
+\paragraph{AssocNIAH.} We then built a NoLiMa-style benchmark calibrated to this model. Each of 304 candidate pairs has a
+needle and a question linked by one association, such as a landmark and its city or country, a diet, a profession or a
+language, in both direct and inverted phrasings. An automatic check ensures that needle and question share no content
+words. Pairs are split into development and test sets by a hash of the underlying fact, so no fact appears in both. A
+pair is kept only if the stock model answers it correctly in at least 2 of 3 attempts with a context of about 512 tokens;
+211 pairs passed. The frozen specification contains 391 samples at 8K and 16K tokens (80 development, 311 test). A
+further 31 samples were removed because the answer word or the character's name already occurred in the haystack. The
+specification's SHA-256 hash begins \texttt{504c9583}.
+
+Every prompt contains only one character, so a model could score by naming the only character it has seen. To detect
+this we added a \emph{mismatch} control: the needle is present, but the question belongs to a different pair. Any
+correct answer under this control comes from the shortcut, not from the association. The development run was stopped at
+about 85\% of samples, once the outcome was clear (Table~\ref{tab:assoc}).
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{8.5cm}cc}
+\toprule
+Method (development split) & 8K ($n=35$) & 16K ($n=32$--33) \\
+\midrule
+Full attention & 14\% & 15\% \\
+Needle removed & 0\% & 0\% \\
+Mismatched question & 9\% & 3\% \\
+Streaming & 0\% & 0\% \\
+H$_2$O & 6\% & 0\% \\
+TOVA & 3\% & 3\% \\
+SGF + correction, sinks kept, original positions (with or without protection) & 0\% & 0\% \\
+\bottomrule
+\end{tabular}
+\caption{AssocNIAH, development split, partial run. At 16K, $n=32$ for the SGF rows and 33 for the others.}
+\label{tab:assoc}
+\end{table}
+
+Associations that the model resolves in a 512-token context are mostly lost at 8K--16K tokens, even with full attention.
+Part of what remains is explained by the shortcut. The benchmark therefore cannot rank cache methods for this model at
+these lengths, and we draw no conclusion about SGF from it. For this model, retrieval without lexical overlap at 8K--16K
+is limited by the model itself, not by the cache.
+
+% =====================================================================
+\section{Memory and speed}
+
+The field holds at most 1{,}312 entries per KV head in each of 42 layers. Each entry costs 43{,}008 bytes across all
+layers and both KV heads, so the field never exceeds about 54\,MiB (44--45\,MiB measured), whereas full attention needs
+42\,KiB per token. The recalled pool holds at most 256 entries (1.1--1.7\,MiB measured). The orbital store (43, 88 and
+179\,KiB at 4K, 8K and 16K tokens) is kept outside the resident state, as in the paper. Peak GPU memory with orbital
+memory is 2{,}955\,MiB, mainly because the surprisal gate computes full-vocabulary logits during prefill. That memory is
+temporary and is not part of the cache.
+
+SGF is slower than full attention. It prefills 640--980 tokens per second against 1{,}080--1{,}790, and decodes 10--11
+tokens per second against 24.5. Most of the overhead comes from Python code that runs for each of the 42 layers at every
+step. Decoding speed does not depend on input length (about 11.2 tokens per second at every length for the field), while
+prefill slows with length for both methods. The SGF paper also reports slower decoding than full attention.
+
+% =====================================================================
+\section{Limitations}
+
+\begin{itemize}
+  \item \textbf{One model.} All results are for MiniCPM5-2B in 4-bit precision, a dense model in which all 42 layers use
+        full attention. The SGF paper uses Gemma~4~E2B, where only 3 global layers are managed. Our findings, in
+        particular the cost of discarding sinks, may not transfer to larger models or to architectures that mix local
+        and global attention.
+  \item \textbf{Small samples.} We used 40 needle samples per length (20 on held-out seeds), 5 texts per length for
+        perplexity and KL, and 30 probe samples per length. Several differences in Section~\ref{sec:sinks} are within
+        noise.
+  \item \textbf{Development data only.} The comparisons in Section~\ref{sec:sinks} have not been confirmed on held-out
+        splits, and the retention probe was used repeatedly to compare configurations.
+  \item \textbf{Lexical tests.} The tests that produced clear differences reward word overlap. The tests designed to
+        avoid it could not separate methods with this model.
+  \item \textbf{Partial reimplementation.} Several mechanisms of SGF are unspecified and were not implemented
+        (Table~\ref{tab:choices}), and our reading of ``filtered out'' for sinks may differ from the author's. Our
+        recall uses word rarity only, and only single-turn use was tested. Our results describe our reimplementation,
+        which may differ from the author's system in ways that matter.
+  \item \textbf{Exploratory diagnostics.} The single-text 4K diagnostics in Section~\ref{sec:sinks} were exploratory
+        and their outputs were not kept; all conclusions rest on the 8K and 16K runs, which are released.
+  \item \textbf{Data.} The WikiText windows used for perplexity span article boundaries, which weakens long-range
+        dependencies.
+\end{itemize}
+
+% =====================================================================
+\section{Conclusion}
+
+SGF can be reimplemented from its paper on a 2B model and a 4\,GB GPU. Without merging it is equivalent to full
+attention, and with orbital memory it retrieves lexically cued needles at 4K--16K tokens from a fixed state of about
+45\,MiB. Its compressed field alone, which the SGF paper does not evaluate separately, did worse than an equal-memory
+streaming cache beyond 4K tokens in our implementation. Two changes closed most of the field's gap to the eviction
+baselines in KL: keeping attention sinks in the field instead of discarding them, and placing wells at their members'
+mean original positions. A second-order correction for merged wells, derived independently here and by
+\citet{rai2026compensation}, removes a systematic under-weighting of wells and mainly helps long-range lexical
+retention. With these changes the field is as close to full attention as the best eviction baseline at 8K and somewhat
+closer at 16K, and keeps far-back lexical content that streaming and TOVA lose. It is comparable to H$_2$O on that
+content, not better, and its perplexity remains higher than plain streaming's. We could not evaluate retrieval without
+word overlap, because the model itself fails such questions at these lengths.
+
+\paragraph{Code and data availability.} Code, the configuration of every named arm, the frozen benchmark specifications
+with their hashes, and the per-sample outputs behind the tables are available at \url{https://github.com/sabeel111/sgf}.
+Model weights and datasets must be downloaded separately under their own licences. NoLiMa data are covered by the Adobe
+Research License (non-commercial research use) and are not redistributed.
+
+\paragraph{Acknowledgements.} The implementation, experiments and drafting were carried out with the help of an AI coding
+assistant (Claude, Anthropic). The author directed the work and reviewed all results and claims.
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\end{document}

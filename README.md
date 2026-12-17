@@ -18,6 +18,9 @@ choices (listed below). Model: `openbmb/MiniCPM5-2B` on an RTX 3050 Laptop (4 GB
 All numbers below come from `results/REPORT_TABLES.md`, which `make_report.py` builds from the raw per-sample
 files in `results/`.
 
+**Write-up:** [`paper/sgf_reimplementation.pdf`](paper/sgf_reimplementation.pdf) (LaTeX source in `paper/`).
+Exact settings of every compared arm: `results/variant_configs.json`.
+
 ## TL;DR
 
 | 16K-token needle test (40 samples) | accuracy | KV / field memory | peak GPU | prefill tok/s | decode tok/s |
@@ -218,7 +221,7 @@ signal. (Concatenated wikitext crosses article boundaries, which weakens long-ra
 
 ### Memory and speed summary
 * **Field:** ≤ 1,312 entries × 43,008 B (42 layers × 2 KV heads × 128 × 2 B × K,V) ≈ **54 MiB at any length**; 44–45 MiB measured.
-  Full KV costs 42 KiB per token: 168 / 336 / 672 MiB at 4K / 8K / 16K, about 5.4 GiB at 128K.
+  Full KV costs 42 KiB per token: 168 / 336 / 672 MiB at 4K / 8K / 16K, about 5.25 GiB at 128K.
 * **Pool:** ≤ 256 entries (≤ 10.5 MiB); 1.1–1.7 MiB measured. **Orbital store:** 43 / 88 / 179 KiB, kept outside the resident state, as in the paper.
 * **Speed:** SGF prefills at 640–980 tok/s against 1,080–1,790 for full KV, and decodes at about 10–11 tok/s against 24.5. All 42 layers re-rotate and
   attend over about 1.3K entries in Python per token. The full-KV gap shrinks with length; SGF's per-token cost does not grow.
@@ -293,7 +296,7 @@ vision-language. **No newer small dense text model than MiniCPM5-2B (2026-09) ex
    remembers that a name occurred far back rather than topic-level understanding. That is still lost entirely by
    streaming, but it favours methods that keep exact tokens (H2O) and should not be read as evidence of semantic gist.
 1e. **Done: eviction baselines, sinks, and merge + protect combinations** (`results/field_eval_*`, `results/gist*`).
-   All at equal memory (~49 MiB at 8K), field only. Baselines: H2O (accumulated attention), TOVA (current-query
+   All at equal memory (43.6–44.2 MiB measured), field only. Baselines: H2O (accumulated attention), TOVA (current-query
    attention), StreamingLLM (4 sinks + window), all keeping original positions.
 
    | | 8K ppl / KL | 16K ppl / KL | gist 8K | gist 16K |
@@ -309,9 +312,10 @@ vision-language. **No newer small dense text model than MiniCPM5-2B (2026-09) ex
    | same + 256 kept exact | 18.66 / 0.170 | 13.98 / 0.119 | 97% | 93% |
    | same + attention-weighted merge cost | 18.46 / 0.168 | 14.01 / 0.125 | 97% | 83% |
 
-   - **Dropping sinks caused most of SGF's loss.** At 4K, keeping sinks and true positions brings SGF + var to
-     ppl 21.57 / KL 0.046, level with H2O (21.51 / 0.045). With sinks kept, SGF has the lowest KL of all arms at 8K and
-     16K, though TOVA has the lowest perplexity.
+   - **Discarding sinks (our reading of the paper's "filtered out") caused most of the gap to the eviction baselines**
+     (sinks alone recover ~70–75% of the KL gap to TOVA). In a single-text 4K diagnostic, keeping sinks and true positions brings SGF + var to
+     ppl 21.57 / KL 0.046, level with H2O (21.51 / 0.045). With sinks kept, SGF has the lowest KL of all arms at 16K
+     (0.117, or 0.113 with protection) and is level with TOVA at 8K (0.165 vs 0.161); TOVA has the lowest perplexity.
    - TOVA has good perplexity but loses the far-back content (gist 30%), the same pattern as the hybrid in 1c.
    - Protecting high-attention tokens from merging (as D2O, EMS and KeepKV do) and the paper position frame do not
      change perplexity meaningfully. Their gist differences against the plain variant are within noise at n = 30
