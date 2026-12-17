@@ -246,6 +246,20 @@ vision-language. **No newer small dense text model than MiniCPM5-2B (2026-09) ex
    Adding the 512 wells *on top of* equal-memory streaming lowers KL to full KV (8K 0.218→0.166, 16K 0.158→0.147) and raises
    top-1 agreement, but not perplexity (8K 18.03→18.09, 16K 13.63→13.91). So the wells do carry information, but less than the
    exact recent tokens they displace at equal memory.
+1b. **Done: variance (Jensen) correction for merged wells** (our addition, not in the paper; `var_corr` in `sgf.py`,
+   `var_unittest.py`, `results/var_unittest*`, `results/field_eval_varcorr*`). A well scores with its mean key, but
+   exp(s·q·mean k) < mean exp(s·q·k) (Jensen's inequality), so log(mass) alone under-weights every merged well. Each well
+   also stores the centered sum of squares of its members' pre-RoPE keys (merged exactly, Chan/Ward update), and its
+   logit gets +½·s²·qᵀΣq. "scalar" stores one number per well (per-dimension variance S/(D·m), ~0 extra memory); "pair"
+   stores one isotropic variance per RoPE pair (d, d+64), which is rotation-invariant (+25% well memory).
+   * Unit test on real keys/queries (8K text, 5 layers, 512 wells from SGF's own merges, exact member logsumexp as truth):
+     tracked statistics match recomputation (relative error 6e-8). The wells' total attention mass is underestimated by
+     −0.29 nats with log(mass) alone (≈ 75% of the true attention, matching the 10% vs 14% share seen in `field_eval`);
+     scalar correction −0.003 (mean |error| 0.32 → 0.17); per-pair overshoots (+0.15), half per-pair −0.07.
+   * End to end (5 texts per length): wells' attention share 0.103 → 0.121 at 8K (target 0.144), KL to full KV
+     0.231 → 0.219 (scalar) / 0.214 (half pair) at 8K and 0.192 → 0.183 / 0.180 at 16K, lower in 8–9 of 10 texts; with
+     wells on top of streaming, KL 0.166 → 0.152 (8K), lower in 10 of 10. Perplexity unchanged within noise (±0.2), so
+     SGF at equal memory still trails streaming on perplexity (19.4 vs 18.0 at 8K).
 2. **Field protections the paper names but does not specify:** release wells that monopolize a head's attention; cap
    the mass bias, e.g. log(1+M) or a temperature; protect wells the model is actively reading. Target: beat equal-memory streaming at 8K and 16K.
 3. **Value-aware merge cost:** add ‖v_i−v_j‖² so tokens with similar keys but different content (digits, names) stay apart.

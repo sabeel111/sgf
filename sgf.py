@@ -51,6 +51,9 @@ class SGFConfig:
     band: int = 512  # positions reserved for wells in the frame
     skip_sinks: bool = True
     mass_bias: object = True  # True/"log": +log m; False/"none"; "half": +0.5 log m; "cap:X": +min(log m, X)
+    var_corr: str = "none"  # Jensen correction for merged wells: "none" | "pair" (per RoPE pair) | "scalar"
+    var_lambda: float = 1.0  # multiplier on the variance correction
+    var_cap: bool = False  # cap the correction at log(mass)
     attn_stats: bool = False  # record share of attention probability landing on wells (diagnostic, slower)
     pool: int = 0  # recalled-pool slots in the frame (orbital recall); 0 = no pool
     frame: str = "paper"  # "paper": age map + min-gap spacing (paper §3.2); "linear": v1 linear compression
@@ -91,6 +94,7 @@ class LayerState:
         self.anchor_k = self.anchor_v = None  # [H, a, D]
         self.wells_k = self.wells_v = None  # [H, n, D]
         self.wells_m = self.wells_p = None  # [H, n] float32
+        self.wells_s = None  # [H, n, P] bf16: centered sum of squares of member keys (P=64 RoPE pairs, or 1)
         self.recent_k = self.recent_v = None  # [H, r, D] (bridge + window)
         self.recent_pos = None  # [r] long (original positions)
         self.recent_sink = None  # [r] bool
@@ -102,7 +106,7 @@ class LayerState:
     def nbytes(self):
         tot = 0
         for t in (self.anchor_k, self.anchor_v, self.wells_k, self.wells_v, self.wells_m,
-                  self.wells_p, self.recent_k, self.recent_v, self.recent_pos):
+                  self.wells_p, self.wells_s, self.recent_k, self.recent_v, self.recent_pos):
             if t is not None:
                 tot += t.numel() * t.element_size()
         return tot
@@ -176,6 +180,28 @@ class SGFCache:
             return torch.log(m).clamp(max=float(mb[4:]))
         raise ValueError(f"unknown mass_bias {mb!r}")
 
+    def _var_correction(self, qr, st, scaling, rep):
+        """Second-order (Gaussian) estimate of log mean_i exp(s q.k_i) - s q.mu for each well:
+        0.5 s^2 q^T Sigma q with an isotropic variance per RoPE pair (d, d+D/2), rotation-invariant."""
+        cfg = self.cfg
+        D = qr.shape[-1]
+        h = D // 2
+        q = qr.float()
+        m = st.wells_m.repeat_interleave(rep, 0)  # [Hq, n]
+        S = st.wells_s.float().repeat_interleave(rep, 0)  # [Hq, n, P]
+        s2 = (scaling * self.attention_scaling) ** 2  # qr already carries attention_scaling; rotated keys add one more
+        if S.shape[-1] == 1:  # scalar: per-dim variance = S / (D m)
+            qn = (q * q).sum(-1)  # [Hq, C]
+            corr = 0.5 * s2 * qn[:, :, None] * (S[..., 0] / (D * m))[:, None, :]
+        else:  # per pair: per-dim variance = S_p / (2 m)
+            qp = q[..., :h] ** 2 + q[..., h:] ** 2  # [Hq, C, h]
+            corr = 0.5 * s2 * torch.einsum("hcp,hnp->hcn", qp, S / (2 * m[..., None]))
+        corr = cfg.var_lambda * corr
+        if cfg.var_cap:
+            corr = torch.minimum(corr, torch.log(m)[:, None, :])
+        self.stats["var_corr_mean"] = self.stats.get("var_corr_mean", 0.0) * 0.99 + 0.01 * corr.mean().item()
+        return corr
+
     def _record_share(self, qr, K, mask, scaling, a, n):
         """Mean over query heads/tokens of the softmax probability on the wells block, and on the
         single heaviest-scoring well. Accumulated per layer in self.stats['well_share']."""
@@ -198,6 +224,8 @@ class SGFCache:
         cfg = self.cfg
         st = self.layers[layer_idx]
         self._cur_layer = layer_idx
+        if getattr(self, "stash", None) is not None and layer_idx in self.stash:
+            self.stash[layer_idx].append((q.detach().clone(), k.detach().clone(), self.cur_pos.clone()))
         H, C, D = k.shape
         Hq = q.shape[0]
         dev, dt = k.device, k.dtype
@@ -252,12 +280,16 @@ class SGFCache:
         K = K.repeat_interleave(rep, 0)
         V = V.repeat_interleave(rep, 0)
 
-        need_bias = n > 0 and cfg.mass_bias not in (False, "none")
+        use_var = n > 0 and cfg.var_corr != "none" and st.wells_s is not None
+        need_bias = n > 0 and (cfg.mass_bias not in (False, "none") or use_var)
         if need_bias or C > 1:
             mask = torch.zeros(Hq if need_bias else 1, C, L_cache + C, device=dev, dtype=torch.float32)
             if need_bias:
                 b = torch.cat(biases, 1).repeat_interleave(rep, 0)  # [Hq, L_cache]
                 mask[:, :, :L_cache] = b[:, None, :]
+            if use_var:
+                corr = self._var_correction(qr, st, scaling, rep)  # [Hq, C, n]
+                mask[:, :, a:a + n] += corr
             if C > 1:
                 causal = torch.ones(C, C, dtype=torch.bool, device=dev).triu(1)
                 mask[:, :, L_cache:].masked_fill_(causal, float("-inf"))
@@ -343,21 +375,25 @@ class SGFCache:
         nv = v.float()
         nm = torch.ones(H, m, device=k.device)
         np_ = pos.float()[None].expand(H, m)
+        P = {"none": 0, "pair": D // 2, "scalar": 1}[self.cfg.var_corr]
+        ns = torch.zeros(H, m, P, device=k.device) if P else None
         if st.wells_k is None:
-            Wk, Wv, Wm, Wp = nk, nv, nm, np_.clone()
+            Wk, Wv, Wm, Wp, Ws = nk, nv, nm, np_.clone(), ns
         else:
             Wk = torch.cat([st.wells_k.float(), nk], 1)
             Wv = torch.cat([st.wells_v.float(), nv], 1)
             Wm = torch.cat([st.wells_m, nm], 1)
             Wp = torch.cat([st.wells_p, np_], 1)
-        Wk, Wv, Wm, Wp = self._merge_to_budget(Wk, Wv, Wm, Wp, self.cfg.wells)
+            Ws = torch.cat([st.wells_s.float(), ns], 1) if P else None
+        Wk, Wv, Wm, Wp, Ws = self._merge_to_budget(Wk, Wv, Wm, Wp, self.cfg.wells, Ws)
         # keep wells ordered by mean position (oldest first) for readability
         order = Wp.argsort(dim=1)
         g = lambda t: t.gather(1, order[..., None].expand_as(t)) if t.dim() == 3 else t.gather(1, order)
         st.wells_k, st.wells_v = g(Wk).to(k.dtype), g(Wv).to(k.dtype)
         st.wells_m, st.wells_p = g(Wm), g(Wp)
+        st.wells_s = g(Ws).to(k.dtype) if Ws is not None else None
 
-    def _merge_to_budget(self, Wk, Wv, Wm, Wp, budget):
+    def _merge_to_budget(self, Wk, Wv, Wm, Wp, budget, Ws=None):
         H = Wk.shape[0]
         ar = None
         while Wk.shape[1] > budget:
@@ -390,16 +426,31 @@ class SGFCache:
                 newk = torch.where(young, torch.where(i_light, ki, kj), newk)
                 newv = torch.where(young, torch.where(i_light, vi, vj), newv)
             newp = (Wp.gather(1, sel) * mi + Wp.gather(1, j) * mj) / ms
+            if Ws is not None:  # Chan/Ward merge of centered sums of squares
+                dk2 = (ki - kj) ** 2  # [H, t, D]
+                if Ws.shape[-1] == 1:
+                    dk2 = dk2.sum(-1, keepdim=True)
+                else:
+                    h = dk2.shape[-1] // 2
+                    dk2 = dk2[..., :h] + dk2[..., h:]
+                si, sj = g3(Ws, sel), g3(Ws, j)
+                news = si + sj + (mi * mj / ms)[..., None] * dk2
+                if self.cfg.keep_young_ratio > 0:
+                    news = torch.where(young, torch.where(i_light, si, sj), news)
             Wk = Wk.scatter(1, sel[..., None].expand(-1, -1, Wk.shape[-1]), newk)
             Wv = Wv.scatter(1, sel[..., None].expand(-1, -1, Wv.shape[-1]), newv)
             Wm = Wm.scatter(1, sel, ms)
             Wp = Wp.scatter(1, sel, newp)
+            if Ws is not None:
+                Ws = Ws.scatter(1, sel[..., None].expand(-1, -1, Ws.shape[-1]), news)
             keep = torch.ones(H, n, dtype=torch.bool, device=Wk.device).scatter(1, j, False)
             idx = keep.nonzero()[:, 1].view(H, n - t)
             Wk, Wv = Wk.gather(1, idx[..., None].expand(-1, -1, Wk.shape[-1])), Wv.gather(1, idx[..., None].expand(-1, -1, Wv.shape[-1]))
             Wm, Wp = Wm.gather(1, idx), Wp.gather(1, idx)
+            if Ws is not None:
+                Ws = Ws.gather(1, idx[..., None].expand(-1, -1, Ws.shape[-1]))
             self.stats["merges"] += t
-        return Wk, Wv, Wm, Wp
+        return Wk, Wv, Wm, Wp, Ws
 
 
 # -------------------------------------------------------------------- model patching
