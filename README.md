@@ -239,8 +239,13 @@ Checked the `openbmb` Hugging Face org on 2026-12-16. The newest text model is *
 vision-language. **No newer small dense text model than MiniCPM5-2B (2026-09) exists**, so MiniCPM5-2B was used as asked.
 
 ## Ideas for improvement (for discussion)
-1. **First, a cheap test:** rerun `field_eval.py` at 8K with `mass_bias` off or capped (e.g. log(1+M)/2). It tests directly whether
-   runaway heavy wells explain the loss to streaming.
+1. **Done: is the mass bias making heavy wells grab attention? No.** (`results/field_eval_massbias_8k*`,
+   `results/field_eval_wells_on_stream*`, 5 texts per length.) Wells receive ~10% of attention probability at 8K, *less* than
+   the 14% the same old tokens get under full attention, and the top well gets about as much as the top old token. Turning the
+   bias off or halving it changes perplexity by under 0.4 (not consistently in one direction) and worsens KL to full KV.
+   Adding the 512 wells *on top of* equal-memory streaming lowers KL to full KV (8K 0.218→0.166, 16K 0.158→0.147) and raises
+   top-1 agreement, but not perplexity (8K 18.03→18.09, 16K 13.63→13.91). So the wells do carry information, but less than the
+   exact recent tokens they displace at equal memory.
 2. **Field protections the paper names but does not specify:** release wells that monopolize a head's attention; cap
    the mass bias, e.g. log(1+M) or a temperature; protect wells the model is actively reading. Target: beat equal-memory streaming at 8K and 16K.
 3. **Value-aware merge cost:** add ‖v_i−v_j‖² so tokens with similar keys but different content (digits, names) stay apart.
