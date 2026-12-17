@@ -292,6 +292,32 @@ vision-language. **No newer small dense text model than MiniCPM5-2B (2026-09) ex
    appears verbatim in the target segment (WikiText bodies name their subject), so it measures whether the cache still
    remembers that a name occurred far back rather than topic-level understanding. That is still lost entirely by
    streaming, but it favours methods that keep exact tokens (H2O) and should not be read as evidence of semantic gist.
+1e. **Done: eviction baselines, sinks, and merge + protect combinations** (`results/field_eval_*`, `results/gist*`).
+   All at equal memory (~49 MiB at 8K), field only. Baselines: H2O (accumulated attention), TOVA (current-query
+   attention), StreamingLLM (4 sinks + window), all keeping original positions.
+
+   | | 8K ppl / KL | 16K ppl / KL | gist 8K | gist 16K |
+   |---|---|---|---|---|
+   | full KV | 16.63 / 0 | 12.58 / 0 | 100% | 100% |
+   | H2O | 18.10 / 0.184 | 13.53 / 0.130 | 90% | 93% |
+   | TOVA | 17.80 / 0.161 | 13.28 / 0.129 | 30% | 30% |
+   | StreamingLLM (4 sinks) | 18.33 / 0.250 | 13.67 / 0.178 | 20% | 23% |
+   | SGF + var, paper form (sinks dropped, paper frame) | 19.46 / 0.219 | 14.73 / 0.183 | 93% | 87% |
+   | **SGF + var, sinks kept, true positions** | 18.40 / 0.165 | 13.87 / 0.117 | 97% | 83% |
+   | same + paper position frame | 18.66 / 0.178 | 14.12 / 0.143 | 100% | 93% |
+   | same + 128 top-attention tokens kept exact | 18.47 / 0.162 | 13.87 / 0.113 | 93% | 97% |
+   | same + 256 kept exact | 18.66 / 0.170 | 13.98 / 0.119 | 97% | 93% |
+   | same + attention-weighted merge cost | 18.46 / 0.168 | 14.01 / 0.125 | 97% | 83% |
+
+   - **Dropping sinks caused most of SGF's loss.** At 4K, keeping sinks and true positions brings SGF + var to
+     ppl 21.57 / KL 0.046, level with H2O (21.51 / 0.045). With sinks kept, SGF has the lowest KL of all arms at 8K and
+     16K, though TOVA has the lowest perplexity.
+   - TOVA has good perplexity but loses the far-back content (gist 30%), the same pattern as the hybrid in 1c.
+   - Protecting high-attention tokens from merging (as D2O, EMS and KeepKV do) and the paper position frame do not
+     change perplexity meaningfully. Their gist differences against the plain variant are within noise at n = 30
+     (best: 4 vs 0 flips at 16K, exact McNemar p = 0.125).
+   - Configuration carried forward: SGF + var with sinks kept and true positions, with and without 128 protected tokens.
+     Results above were obtained on dev data and must be confirmed on the frozen test splits.
 2. **Field protections the paper names but does not specify:** release wells that monopolize a head's attention; cap
    the mass bias, e.g. log(1+M) or a temperature; protect wells the model is actively reading. Target: beat equal-memory streaming at 8K and 16K.
 3. **Value-aware merge cost:** add ‖v_i−v_j‖² so tokens with similar keys but different content (digits, names) stay apart.
