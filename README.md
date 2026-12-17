@@ -260,6 +260,29 @@ vision-language. **No newer small dense text model than MiniCPM5-2B (2026-09) ex
      0.231 → 0.219 (scalar) / 0.214 (half pair) at 8K and 0.192 → 0.183 / 0.180 at 16K, lower in 8–9 of 10 texts; with
      wells on top of streaming, KL 0.166 → 0.152 (8K), lower in 10 of 10. Perplexity unchanged within noise (±0.2), so
      SGF at equal memory still trails streaming on perplexity (19.4 vs 18.0 at 8K).
+1c. **Done: hybrid layer allocation** (`layer_cfg` in `sgf.py`, `results/field_eval_hybrid*`). At equal memory (43.8 MiB),
+   wells only on the 8 layers that put the most attention on old tokens (0, 1, 4, 11, 13, 15, 19, 28; 1600 wells each,
+   other layers a 768+256 recent window) beat SGF on all layers on perplexity (8K 19.46 → 18.70, 16K 14.73 → 14.07) and
+   KL (0.219 → 0.211, 0.183 → 0.164); the same budget on the 8 *least* far-looking layers gives no gain over no wells.
+   Perplexity still trails streaming (18.03 / 13.63) and tracks the size of the exact recent window. But see 1d: the
+   hybrid loses the long-range gist.
+1d. **Done: field-only gist test** (`gist_test.py`, `results/gist*`; orbital memory off). A document built from WikiText
+   article bodies (titles and headings removed) contains one ~1200-token target article segment that ends 3.8K–6.6K
+   (8K) or 8.0K–14.4K (16K) tokens before the question: "which subject is discussed: A–D" (target title vs 3 absent
+   articles), scored by the letter probabilities. 30 samples per length.
+
+   | | 8K acc | 16K acc |
+   |---|---|---|
+   | no document (prior) | 23% | 37% |
+   | full KV | 100% | 100% |
+   | streaming, equal memory | 23% | 30% |
+   | SGF (paper form) | 90% | 60% |
+   | **SGF + variance correction (scalar)** | **93%** | **87%** |
+   | hybrid (8 layers, best perplexity) | 37% | 33% |
+
+   The field keeps long-range gist that streaming loses entirely, and perplexity hides it (the hybrid has the best
+   perplexity but loses the gist). At 16K the variance correction is decisive: 9 samples flip to correct, 1 to wrong
+   (exact McNemar p ≈ 0.02). Layers were chosen and the test was designed by us; small samples.
 2. **Field protections the paper names but does not specify:** release wells that monopolize a head's attention; cap
    the mass bias, e.g. log(1+M) or a temperature; protect wells the model is actively reading. Target: beat equal-memory streaming at 8K and 16K.
 3. **Value-aware merge cost:** add ‖v_i−v_j‖² so tokens with similar keys but different content (digits, names) stay apart.
