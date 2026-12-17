@@ -288,6 +288,10 @@ vision-language. **No newer small dense text model than MiniCPM5-2B (2026-09) ex
    The field keeps long-range gist that streaming loses entirely, and perplexity hides it (the hybrid has the best
    perplexity but loses the gist). At 16K the variance correction is decisive: 9 samples flip to correct, 1 to wrong
    (exact McNemar p ≈ 0.02). Layers were chosen and the test was designed by us; small samples.
+   **Caveat (checked afterwards): the test is largely lexical.** In 59 of 60 samples every word of the correct title
+   appears verbatim in the target segment (WikiText bodies name their subject), so it measures whether the cache still
+   remembers that a name occurred far back rather than topic-level understanding. That is still lost entirely by
+   streaming, but it favours methods that keep exact tokens (H2O) and should not be read as evidence of semantic gist.
 2. **Field protections the paper names but does not specify:** release wells that monopolize a head's attention; cap
    the mass bias, e.g. log(1+M) or a temperature; protect wells the model is actively reading. Target: beat equal-memory streaming at 8K and 16K.
 3. **Value-aware merge cost:** add ‖v_i−v_j‖² so tokens with similar keys but different content (digits, names) stay apart.
