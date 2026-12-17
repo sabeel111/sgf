@@ -246,7 +246,11 @@ vision-language. **No newer small dense text model than MiniCPM5-2B (2026-09) ex
    Adding the 512 wells *on top of* equal-memory streaming lowers KL to full KV (8K 0.218→0.166, 16K 0.158→0.147) and raises
    top-1 agreement, but not perplexity (8K 18.03→18.09, 16K 13.63→13.91). So the wells do carry information, but less than the
    exact recent tokens they displace at equal memory.
-1b. **Done: variance (Jensen) correction for merged wells** (our addition, not in the paper; `var_corr` in `sgf.py`,
+1b. **Done: variance (Jensen) correction for merged wells** (not in the SGF paper, but the formula is prior art: the
+   second-order summary log n + q·k̄/√d + qᵀΣq/(2d) is Proposition 2 of Rai, *What Learned KV-Cache Compensation Actually
+   Repairs*, arXiv 2612.11620, and MomentKV, arXiv 2606.01563, adds a covariance term. Rai finds it valid only when the
+   summarized scores vary little, and harmful for one summary of thousands of evicted tokens. What we add is applying
+   it per well, to small clusters from Ward merges, where the unit test below shows the scalar form is nearly unbiased; `var_corr` in `sgf.py`,
    `var_unittest.py`, `results/var_unittest*`, `results/field_eval_varcorr*`). A well scores with its mean key, but
    exp(s·q·mean k) < mean exp(s·q·k) (Jensen's inequality), so log(mass) alone under-weights every merged well. Each well
    also stores the centered sum of squares of its members' pre-RoPE keys (merged exactly, Chan/Ward update), and its
