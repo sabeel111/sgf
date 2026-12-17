@@ -1,0 +1,8 @@
+.venv/
+models/
+.hf_home/
+data/
+__pycache__/
+*.pyc
+paper/*.pdf
+*.log

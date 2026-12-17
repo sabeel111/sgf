@@ -1,0 +1,121 @@
+{
+  "tokens": 3000,
+  "chunk": 512,
+  "window_only": {
+    "config": {
+      "anchor": 4,
+      "wells": 8192,
+      "bridge": 256,
+      "window": 8192,
+      "band": 8192,
+      "skip_sinks": false,
+      "mass_bias": true,
+      "frame": "paper",
+      "keep_young_ratio": 0.0
+    },
+    "argmax_agreement": 0.984000027179718,
+    "max_abs_logit_diff": 0.59375,
+    "mean_abs_logit_diff": 0.04292286932468414,
+    "stats": {
+      "merges": 0,
+      "absorbed": 0,
+      "dropped_sinks": 0,
+      "max_frame_pos": 2999.0
+    },
+    "entries_layer0": [
+      4,
+      0,
+      2996
+    ]
+  },
+  "wells_no_merge": {
+    "config": {
+      "anchor": 32,
+      "wells": 8192,
+      "bridge": 128,
+      "window": 256,
+      "band": 8192,
+      "skip_sinks": false,
+      "mass_bias": true,
+      "frame": "paper",
+      "keep_young_ratio": 0.0
+    },
+    "argmax_agreement": 0.984000027179718,
+    "max_abs_logit_diff": 0.59375,
+    "mean_abs_logit_diff": 0.04292286932468414,
+    "stats": {
+      "merges": 0,
+      "absorbed": 113904,
+      "dropped_sinks": 0,
+      "max_frame_pos": 2999.0
+    },
+    "entries_layer0": [
+      32,
+      2712,
+      256
+    ]
+  },
+  "wells_no_merge_skip_sinks": {
+    "config": {
+      "anchor": 32,
+      "wells": 8192,
+      "bridge": 128,
+      "window": 256,
+      "band": 8192,
+      "skip_sinks": true,
+      "mass_bias": true,
+      "frame": "paper",
+      "keep_young_ratio": 0.0
+    },
+    "argmax_agreement": 0.949999988079071,
+    "max_abs_logit_diff": 10.9296875,
+    "mean_abs_logit_diff": 0.21059048175811768,
+    "stats": {
+      "merges": 0,
+      "absorbed": 94206,
+      "dropped_sinks": 19698,
+      "max_frame_pos": 2999.0
+    },
+    "entries_layer0": [
+      32,
+      2243,
+      256
+    ]
+  },
+  "default_compressed": {
+    "config": {
+      "anchor": 32,
+      "wells": 512,
+      "bridge": 256,
+      "window": 512,
+      "band": 512,
+      "skip_sinks": true,
+      "mass_bias": true,
+      "frame": "paper",
+      "keep_young_ratio": 0.0
+    },
+    "argmax_agreement": 0.9593333601951599,
+    "max_abs_logit_diff": 10.29296875,
+    "mean_abs_logit_diff": 0.1453132927417755,
+    "stats": {
+      "merges": 63882,
+      "absorbed": 85386,
+      "dropped_sinks": 17766,
+      "max_frame_pos": 1823.0
+    },
+    "entries_layer0": [
+      32,
+      512,
+      512
+    ]
+  },
+  "baseline_vs_baseline": {
+    "argmax_agreement": 1.0,
+    "max_abs_logit_diff": 0.0
+  },
+  "baseline_eager_vs_sdpa": {
+    "argmax_agreement": 0.984666645526886,
+    "max_abs_logit_diff": 0.58087158203125,
+    "mean_abs_logit_diff": 0.046797581017017365
+  }
+}
